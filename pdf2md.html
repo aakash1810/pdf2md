@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PDF to Markdown</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --ink:#1b1f24; --mut:#6b7280; --acc:#2457d6; --line:#e3e6ea; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#111418; --card:#1a1e24; --ink:#e8eaed; --mut:#98a0ab; --acc:#6d95ff; --line:#2a2f37; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font:16px/1.45 system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--ink); }
+  main { max-width:560px; margin:0 auto; padding:20px 16px 40px; }
+  h1 { font-size:22px; margin:4px 0 4px; }
+  p.sub { color:var(--mut); margin:0 0 16px; font-size:14px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px; margin-bottom:14px; }
+  label.drop { display:block; border:2px dashed var(--line); border-radius:12px; padding:28px 12px; text-align:center; cursor:pointer; color:var(--mut); }
+  label.drop.on { border-color:var(--acc); color:var(--ink); }
+  input[type=file] { display:none; }
+  .row { display:flex; gap:10px; align-items:center; margin-top:12px; flex-wrap:wrap; }
+  .row label { font-size:14px; color:var(--mut); }
+  input[type=number] { width:84px; padding:8px; border-radius:8px; border:1px solid var(--line); background:var(--bg); color:var(--ink); font-size:16px; }
+  button { font:inherit; font-weight:600; border:0; border-radius:10px; padding:12px 16px; background:var(--acc); color:#fff; cursor:pointer; }
+  button.sec { background:transparent; color:var(--acc); border:1px solid var(--acc); }
+  button:disabled { opacity:.45; cursor:default; }
+  .bar { height:10px; background:var(--line); border-radius:6px; overflow:hidden; margin:10px 0 6px; }
+  .bar > div { height:100%; width:0; background:var(--acc); transition:width .15s; }
+  #status { font-size:14px; color:var(--mut); min-height:20px; }
+  #err { color:#c0392b; font-size:14px; }
+  .chk { display:flex; gap:8px; align-items:center; font-size:14px; color:var(--mut); margin-top:10px; }
+  textarea { width:100%; height:180px; margin-top:10px; border-radius:10px; border:1px solid var(--line); background:var(--bg); color:var(--ink); padding:10px; font:13px/1.4 ui-monospace,monospace; }
+</style>
+</head>
+<body>
+<main>
+  <h1>PDF to Markdown</h1>
+  <p class="sub">Runs entirely on your device. Handles 1,000+ pages, converting page by page. Nothing is uploaded.</p>
+
+  <div class="card">
+    <label class="drop" id="drop"><span id="dropText">Tap to choose a PDF, or drop one here</span>
+      <input type="file" id="file" accept="application/pdf,.pdf"></label>
+    <div class="row">
+      <label>Pages</label>
+      <input type="number" id="from" min="1" placeholder="from">
+      <label>to</label>
+      <input type="number" id="to" min="1" placeholder="to">
+    </div>
+    <div class="row">
+      <label>Split every</label>
+      <input type="number" id="split" min="0" placeholder="0">
+      <label>pages (0 = one file)</label>
+    </div>
+    <label class="chk"><input type="checkbox" id="marks"> Add page-number comments (&lt;!-- page N --&gt;)</label>
+    <div class="row">
+      <button id="go" disabled>Convert</button>
+      <button id="stop" class="sec" disabled>Cancel</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="bar"><div id="fill"></div></div>
+    <div id="status">Waiting for a file.</div>
+    <div id="err"></div>
+    <div class="row" id="results"></div>
+    <textarea id="preview" readonly placeholder="Preview of the first pages appears here" style="display:none"></textarea>
+  </div>
+</main>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js"></script>
+<script>
+/* ===== conversion core ===== */
+function median(a){ if(!a.length) return 12; a=a.slice().sort((x,y)=>x-y); return a[a.length>>1]; }
+
+// Extract positioned text lines from one page.
+async function pageLines(page){
+  const tc = await page.getTextContent();
+  const items = [];
+  for (const it of tc.items) {
+    if (!it.str || !it.str.trim()) { if (it.str === ' ' ) items.push({s:' ',x:it.transform[4],y:it.transform[5],h:Math.abs(it.transform[3])||it.height,w:it.width,f:it.fontName,sp:true}); continue; }
+    items.push({s:it.str,x:it.transform[4],y:it.transform[5],h:Math.abs(it.transform[3])||it.height,w:it.width,f:it.fontName});
+  }
+  // group into lines by baseline
+  items.sort((a,b)=> (b.y-a.y) || (a.x-b.x));
+  const lines = [];
+  for (const it of items) {
+    const last = lines[lines.length-1];
+    if (last && Math.abs(last.y - it.y) <= Math.max(2, last.h*0.4)) last.parts.push(it);
+    else lines.push({y:it.y, h:it.h, parts:[it]});
+  }
+  const out = [];
+  for (const ln of lines) {
+    ln.parts.sort((a,b)=>a.x-b.x);
+    let text = '', prevEnd = null, size = 0, chars = 0, bold = 0;
+    for (const p of ln.parts) {
+      if (p.sp) { if (!text.endsWith(' ')) text += ' '; prevEnd = p.x + p.w; continue; }
+      if (prevEnd !== null && p.x - prevEnd > p.h*0.15 && !text.endsWith(' ') && !p.s.startsWith(' ')) text += ' ';
+      text += p.s; prevEnd = p.x + p.w;
+      size += p.h * p.s.length; chars += p.s.length;
+      if (/bold|black|heavy|semibold/i.test(p.f||'')) bold += p.s.length;
+    }
+    text = text.replace(/\s+/g,' ').trim();
+    if (!text) continue;
+    out.push({text, y:ln.y, x:ln.parts[0].x, size: chars? size/chars : ln.h, bold: chars? bold/chars > 0.6 : false});
+  }
+  return out;
+}
+
+// Most common font size across sample pages = body text size.
+async function detectBody(doc, first, last){
+  const counts = new Map();
+  const n = last - first + 1, step = Math.max(1, Math.floor(n/40));
+  for (let p = first; p <= last; p += step) {
+    const page = await doc.getPage(p);
+    for (const l of await pageLines(page)) {
+      const k = Math.round(l.size*2)/2;
+      counts.set(k, (counts.get(k)||0) + l.text.length);
+    }
+    page.cleanup();
+  }
+  let best = 12, bc = -1;
+  for (const [k,c] of counts) if (c > bc) { best = k; bc = c; }
+  return best;
+}
+
+function linesToMd(lines, body){
+  const md = [];
+  let para = [], prevLine = null;
+  const flush = () => { if (para.length) { md.push(para.join(' ').replace(/\s+/g,' ')); para = []; } };
+  for (const l of lines) {
+    const ratio = l.size / body;
+    const gap = prevLine ? prevLine.y - l.y : 0;
+    let h = 0;
+    if (l.text.length < 140) {
+      if (ratio >= 1.6) h = 1; else if (ratio >= 1.3) h = 2; else if (ratio >= 1.12) h = 3;
+      else if (l.bold && ratio >= 0.95 && l.text.length < 90 && !/[.,;]$/.test(l.text)) h = 4;
+    }
+    if (h) {
+      flush();
+      const merge = md.length && md[md.length-1].startsWith('#'.repeat(h)+' ') && prevLine && prevLine.heading === h && gap < l.size*1.8;
+      if (merge) md[md.length-1] += ' ' + l.text; else md.push('#'.repeat(h) + ' ' + l.text);
+      l.heading = h;
+    } else {
+      const bullet = /^([•▪◦●■‣·–—-])\s+(.*)/.exec(l.text);
+      const numbered = /^(\d{1,3}[.)])\s+(.*)/.exec(l.text);
+      const newPara = !prevLine || prevLine.heading || gap > l.size*1.7;
+      if (bullet || numbered) { flush(); md.push(bullet ? '- ' + bullet[2] : numbered[1].replace(')','.') + ' ' + numbered[2]); l.listItem = true; }
+      else if (prevLine && prevLine.listItem && gap < l.size*1.7 && l.x > prevLine.x) { md[md.length-1] += ' ' + l.text; l.listItem = true; }
+      else {
+        if (newPara) flush();
+        if (para.length && /[A-Za-z]-$/.test(para[para.length-1])) para[para.length-1] = para[para.length-1].slice(0,-1) + l.text;
+        else para.push(l.text);
+      }
+    }
+    prevLine = l;
+  }
+  flush();
+  return md.join('\n\n');
+}
+
+async function pageToMd(doc, p, body){
+  const page = await doc.getPage(p);
+  const lines = await pageLines(page);
+  page.cleanup();
+  return linesToMd(lines, body);
+}
+/* ===== end conversion core ===== */
+
+/* ===== UI ===== */
+if (typeof document !== 'undefined') (async function(){
+  const $ = id => document.getElementById(id);
+  let file = null, cancel = false, urls = [];
+  const WORKER = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+
+  pdfjsLib.GlobalWorkerOptions.workerSrc = WORKER; // worker script is already loaded above, so it runs in-page
+  const ready = Promise.resolve();
+
+  function setFile(f){
+    if (!f) return;
+    file = f; $('dropText').textContent = f.name + '  (' + (f.size/1048576).toFixed(1) + ' MB)';
+    $('drop').classList.add('on'); $('go').disabled = false; $('status').textContent = 'Ready.';
+    $('err').textContent = ''; $('results').innerHTML = ''; $('fill').style.width = '0';
+  }
+  $('file').addEventListener('change', e => setFile(e.target.files[0]));
+  const drop = $('drop');
+  drop.addEventListener('dragover', e => { e.preventDefault(); });
+  drop.addEventListener('drop', e => { e.preventDefault(); setFile(e.dataTransfer.files[0]); });
+  $('stop').onclick = () => { cancel = true; };
+
+  function addDownload(name, parts, label){
+    const blob = new Blob(parts, {type:'text/markdown;charset=utf-8'});
+    const url = URL.createObjectURL(blob); urls.push(url);
+    const wrap = document.createElement('div'); wrap.style.cssText = 'width:100%;display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:6px';
+    const tag = document.createElement('span'); tag.textContent = name; tag.style.cssText = 'width:100%;font-size:13px;color:var(--mut);word-break:break-all';
+    wrap.appendChild(tag);
+    const mk = (t, fn, sec) => { const b = document.createElement('button'); b.textContent = t; if (sec) b.className = 'sec'; b.onclick = async () => { try { await fn(b); } catch(e) { if (e && e.name !== 'AbortError') $('err').textContent = t + ' failed: ' + (e.message||e); } }; wrap.appendChild(b); };
+    const file = new File([blob], name, {type:'text/markdown'});
+    if (navigator.canShare && navigator.canShare({files:[file]}))
+      mk('Save / Share', () => navigator.share({files:[file], title:name}));
+    mk('Download', () => { const a = document.createElement('a'); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove(); }, true);
+    mk('Copy text', async b => { await navigator.clipboard.writeText(await blob.text()); b.textContent = 'Copied'; setTimeout(()=>b.textContent='Copy text', 1500); }, true);
+    $('results').appendChild(wrap);
+  }
+
+  $('go').onclick = async () => {
+    $('err').textContent = ''; $('results').innerHTML = ''; urls.forEach(URL.revokeObjectURL); urls = [];
+    cancel = false; $('go').disabled = true; $('stop').disabled = false;
+    try {
+      await ready;
+      const buf = await file.arrayBuffer();
+      const doc = await pdfjsLib.getDocument({data: buf}).promise;
+      const total = doc.numPages;
+      const first = Math.max(1, +$('from').value || 1);
+      const last = Math.min(total, +$('to').value || total);
+      if (first > last) throw new Error('Page range is invalid (PDF has ' + total + ' pages).');
+      const split = Math.max(0, +$('split').value || 0), marks = $('marks').checked;
+      $('status').textContent = 'Analyzing layout...';
+      const body = await detectBody(doc, first, last);
+      const base = file.name.replace(/\.pdf$/i, '');
+      let parts = [], partNo = 1, inPart = 0, empty = 0, previewTxt = '';
+      const t0 = performance.now();
+      for (let p = first; p <= last; p++) {
+        if (cancel) break;
+        let md = '';
+        try { md = await pageToMd(doc, p, body); } catch(e) { md = '<!-- page ' + p + ': error -->'; }
+        if (!md.trim()) empty++;
+        if (split && inPart >= split) { addDownload(base + '_part' + String(partNo).padStart(3,'0') + '.md', parts, 'Download part ' + partNo); parts = []; partNo++; inPart = 0; }
+        const chunk = (marks ? '<!-- page ' + p + ' -->\n\n' : '') + md + '\n\n';
+        parts.push(chunk); inPart++;
+        if (previewTxt.length < 3000) previewTxt += chunk;
+        if ((p - first) % 5 === 0 || p === last) {
+          const done = p - first + 1, n = last - first + 1;
+          $('fill').style.width = (100*done/n) + '%';
+          const el = (performance.now() - t0)/1000, eta = el/done*(n-done);
+          $('status').textContent = 'Page ' + p + ' of ' + last + '  (~' + Math.round(eta) + 's left)';
+          await new Promise(r => setTimeout(r));
+        }
+      }
+      const n = last - first + 1;
+      if (parts.length) addDownload(split ? base + '_part' + String(partNo).padStart(3,'0') + '.md' : base + '.md', parts, split ? 'Download part ' + partNo : 'Download ' + base + '.md');
+      $('status').textContent = cancel ? 'Cancelled. Partial output is available below.' : 'Done. ' + n + ' pages converted.';
+      if (!cancel && empty > n*0.5) $('err').textContent = 'Most pages had no text. This PDF is probably scanned and needs OCR first.';
+      $('preview').style.display = 'block'; $('preview').value = previewTxt;
+      await doc.destroy();
+    } catch (e) {
+      $('err').textContent = 'Error: ' + (e && e.message || e);
+    } finally { $('go').disabled = false; $('stop').disabled = true; }
+  };
+})();
+</script>
+</body>
+</html>
